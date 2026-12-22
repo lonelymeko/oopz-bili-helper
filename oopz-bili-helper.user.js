@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         OOPZ B站放映室助手 (直链 + 信息 + 弹幕)
+// @name         OOPZ B站放映室助手 (视频/直播直链 + 信息 + 弹幕)
 // @namespace    https://oopz.lonelymeko.top/
-// @version      1.0.0
-// @description  一键解析并复制 B 站视频直链、视频信息与弹幕包 (OOPZ_BILI_V1)，无缝粘贴到 OOPZ 放映室同步播放与展示弹幕
+// @version      1.1.0
+// @description  一键解析并复制 B 站视频或直播直链、房间信息与弹幕包 (OOPZ_BILI_V1)，无缝粘贴到 OOPZ 放映室同步播放与展示弹幕
 // @author       lonelymeko
 // @license      MIT
 // @homepageURL  https://github.com/lonelymeko/oopz-bili-helper
@@ -13,6 +13,7 @@
 // @match        https://www.bilibili.com/list/*
 // @match        https://www.bilibili.com/festival/*
 // @match        https://www.bilibili.com/*
+// @match        https://live.bilibili.com/*
 // @match        https://search.bilibili.com/*
 // @match        https://space.bilibili.com/*
 // @match        https://t.bilibili.com/*
@@ -23,6 +24,7 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @connect      api.bilibili.com
+// @connect      api.live.bilibili.com
 // @connect      comment.bilibili.com
 // @run-at       document-idle
 // ==/UserScript==
@@ -34,17 +36,27 @@
   const DEFAULT_OOPZ_URL = 'https://oopz.lonelymeko.top/';
   const MAX_DANMAKU_COUNT = 6000;
   const QUALITY_LABELS = {
+    10000: '原画',
+    400: '蓝光',
+    250: '超清',
+    150: '高清',
+    80: '1080P',
     127: '8K',
     125: 'HDR',
     120: '4K',
     116: '1080P60',
     112: '1080P+',
-    80: '1080P',
     74: '720P60',
     64: '720P',
     32: '480P',
     16: '360P',
   };
+
+  const WBI_MIXIN_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38,
+    41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36,
+    20, 34, 44, 52,
+  ];
 
   const STORE_KEYS = {
     oopzUrl: 'oopz_bili_site_url',
@@ -52,6 +64,8 @@
     preferUpos: 'oopz_bili_prefer_upos',
     expanded: 'oopz_bili_panel_expanded',
   };
+
+  let cachedNavState = null;
 
   function getOopzUrl() {
     const val = String(GM_getValue(STORE_KEYS.oopzUrl, DEFAULT_OOPZ_URL) || DEFAULT_OOPZ_URL).trim();
@@ -95,8 +109,8 @@
     });
   }
 
-  async function gmGetJSON(url) {
-    const text = await gmGetText(url, { Accept: 'application/json' });
+  async function gmGetJSON(url, headers = {}) {
+    const text = await gmGetText(url, { Accept: 'application/json', ...headers });
     try {
       return JSON.parse(text);
     } catch {
@@ -131,12 +145,142 @@
     return true;
   }
 
+  // 轻量纯 JS MD5，用于给 B 站 live getDanmuInfo 生成 WBI 签名
+  function md5(input) {
+    function rotateLeft(val, shift) {
+      return (val << shift) | (val >>> (32 - shift));
+    }
+    function addUnsigned(x, y) {
+      const lsw = (x & 0xffff) + (y & 0xffff);
+      const msw = (x >> 16) + (y >> 16) + (lsw >> 16);
+      return (msw << 16) | (lsw & 0xffff);
+    }
+    function cmn(q, a, b, x, s, t) {
+      return addUnsigned(rotateLeft(addUnsigned(addUnsigned(a, q), addUnsigned(x, t)), s), b);
+    }
+    function ff(a, b, c, d, x, s, t) {
+      return cmn((b & c) | (~b & d), a, b, x, s, t);
+    }
+    function gg(a, b, c, d, x, s, t) {
+      return cmn((b & d) | (c & ~d), a, b, x, s, t);
+    }
+    function hh(a, b, c, d, x, s, t) {
+      return cmn(b ^ c ^ d, a, b, x, s, t);
+    }
+    function ii(a, b, c, d, x, s, t) {
+      return cmn(c ^ (b | ~d), a, b, x, s, t);
+    }
+    function toHex(val) {
+      let str = '';
+      for (let i = 0; i <= 3; i += 1) {
+        const byte = (val >>> (i * 8)) & 255;
+        str += byte.toString(16).padStart(2, '0');
+      }
+      return str;
+    }
+    const bytes = new TextEncoder().encode(String(input));
+    const wordCount = (((bytes.length + 8) >> 6) + 1) * 16;
+    const words = new Array(wordCount).fill(0);
+    for (let i = 0; i < bytes.length; i += 1) {
+      words[i >> 2] |= bytes[i] << ((i % 4) * 8);
+    }
+    words[bytes.length >> 2] |= 0x80 << ((bytes.length % 4) * 8);
+    const bitLen = bytes.length * 8;
+    words[wordCount - 2] = bitLen & 0xffffffff;
+    words[wordCount - 1] = Math.floor(bitLen / 0x100000000);
+
+    let a = 0x67452301;
+    let b = 0xefcdab89;
+    let c = 0x98badcfe;
+    let d = 0x10325476;
+
+    for (let k = 0; k < wordCount; k += 16) {
+      const aa = a;
+      const bb = b;
+      const cc = c;
+      const dd = d;
+      a = ff(a, b, c, d, words[k + 0], 7, 0xd76aa478); d = ff(d, a, b, c, words[k + 1], 12, 0xe8c7b756);
+      c = ff(c, d, a, b, words[k + 2], 17, 0x242070db); b = ff(b, c, d, a, words[k + 3], 22, 0xc1bdceee);
+      a = ff(a, b, c, d, words[k + 4], 7, 0xf57c0faf); d = ff(d, a, b, c, words[k + 5], 12, 0x4787c62a);
+      c = ff(c, d, a, b, words[k + 6], 17, 0xa8304613); b = ff(b, c, d, a, words[k + 7], 22, 0xfd469501);
+      a = ff(a, b, c, d, words[k + 8], 7, 0x698098d8); d = ff(d, a, b, c, words[k + 9], 12, 0x8b44f7af);
+      c = ff(c, d, a, b, words[k + 10], 17, 0xffff5bb1); b = ff(b, c, d, a, words[k + 11], 22, 0x895cd7be);
+      a = ff(a, b, c, d, words[k + 12], 7, 0x6b901122); d = ff(d, a, b, c, words[k + 13], 12, 0xfd987193);
+      c = ff(c, d, a, b, words[k + 14], 17, 0xa679438e); b = ff(b, c, d, a, words[k + 15], 22, 0x49b40821);
+      a = gg(a, b, c, d, words[k + 1], 5, 0xf61e2562); d = gg(d, a, b, c, words[k + 6], 9, 0xc040b340);
+      c = gg(c, d, a, b, words[k + 11], 14, 0x265e5a51); b = gg(b, c, d, a, words[k + 0], 20, 0xe9b6c7aa);
+      a = gg(a, b, c, d, words[k + 5], 5, 0xd62f105d); d = gg(d, a, b, c, words[k + 10], 9, 0x02441453);
+      c = gg(c, d, a, b, words[k + 15], 14, 0xd8a1e681); b = gg(b, c, d, a, words[k + 4], 20, 0xe7d3fbc8);
+      a = gg(a, b, c, d, words[k + 9], 5, 0x21e1cde6); d = gg(d, a, b, c, words[k + 14], 9, 0xc33707d6);
+      c = gg(c, d, a, b, words[k + 3], 14, 0xf4d50d87); b = gg(b, c, d, a, words[k + 8], 20, 0x455a14ed);
+      a = gg(a, b, c, d, words[k + 13], 5, 0xa9e3e905); d = gg(d, a, b, c, words[k + 2], 9, 0xfcefa3f8);
+      c = gg(c, d, a, b, words[k + 7], 14, 0x676f02d9); b = gg(b, c, d, a, words[k + 12], 20, 0x8d2a4c8a);
+      a = hh(a, b, c, d, words[k + 5], 4, 0xfffa3942); d = hh(d, a, b, c, words[k + 8], 11, 0x8771f681);
+      c = hh(c, d, a, b, words[k + 11], 16, 0x6d9d6122); b = hh(b, c, d, a, words[k + 14], 23, 0xfde5380c);
+      a = hh(a, b, c, d, words[k + 1], 4, 0xa4beea44); d = hh(d, a, b, c, words[k + 4], 11, 0x4bdecfa9);
+      c = hh(c, d, a, b, words[k + 7], 16, 0xf6bb4b60); b = hh(b, c, d, a, words[k + 10], 23, 0xbebfbc70);
+      a = hh(a, b, c, d, words[k + 13], 4, 0x289b7ec6); d = hh(d, a, b, c, words[k + 0], 11, 0xeaa127fa);
+      c = hh(c, d, a, b, words[k + 3], 16, 0xd4ef3085); b = hh(b, c, d, a, words[k + 6], 23, 0x04881d05);
+      a = hh(a, b, c, d, words[k + 9], 4, 0xd9d4d039); d = hh(d, a, b, c, words[k + 12], 11, 0xe6db99e5);
+      c = hh(c, d, a, b, words[k + 15], 16, 0x1fa27cf8); b = hh(b, c, d, a, words[k + 2], 23, 0xc4ac5665);
+      a = ii(a, b, c, d, words[k + 0], 6, 0xf4292244); d = ii(d, a, b, c, words[k + 7], 10, 0x432aff97);
+      c = ii(c, d, a, b, words[k + 14], 15, 0xab9423a7); b = ii(b, c, d, a, words[k + 5], 21, 0xfc93a039);
+      a = ii(a, b, c, d, words[k + 12], 6, 0x655b59c3); d = ii(d, a, b, c, words[k + 3], 10, 0x8f0ccc92);
+      c = ii(c, d, a, b, words[k + 10], 15, 0xffeff47d); b = ii(b, c, d, a, words[k + 1], 21, 0x85845dd1);
+      a = ii(a, b, c, d, words[k + 8], 6, 0x6fa87e4f); d = ii(d, a, b, c, words[k + 15], 10, 0xfe2ce6e0);
+      c = ii(c, d, a, b, words[k + 6], 15, 0xa3014314); b = ii(b, c, d, a, words[k + 13], 21, 0x4e0811a1);
+      a = ii(a, b, c, d, words[k + 4], 6, 0xf7537e82); d = ii(d, a, b, c, words[k + 11], 10, 0xbd3af235);
+      c = ii(c, d, a, b, words[k + 2], 15, 0x2ad7d2bb); b = ii(b, c, d, a, words[k + 9], 21, 0xeb86d391);
+      a = addUnsigned(a, aa); b = addUnsigned(b, bb); c = addUnsigned(c, cc); d = addUnsigned(d, dd);
+    }
+    return toHex(a) + toHex(b) + toHex(c) + toHex(d);
+  }
+
+  function readCookieValue(name) {
+    try {
+      const m = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
+      return m ? decodeURIComponent(m[1]) : '';
+    } catch {
+      return '';
+    }
+  }
+
+  async function getNavState() {
+    if (cachedNavState && Date.now() - cachedNavState.at < 5 * 60 * 1000) {
+      return cachedNavState;
+    }
+    const resp = await gmGetJSON('https://api.bilibili.com/x/web-interface/nav');
+    const data = (resp && resp.data) || {};
+    const wbi = data.wbi_img || {};
+    const imgKey = String(wbi.img_url || '').split('/').pop().split('.')[0] || '';
+    const subKey = String(wbi.sub_url || '').split('/').pop().split('.')[0] || '';
+    const raw = imgKey + subKey;
+    const mixinKey = raw.length >= 64 ? WBI_MIXIN_TAB.map((idx) => raw[idx]).join('').slice(0, 32) : '';
+    const mid = Number(data.mid || 0);
+    cachedNavState = { at: Date.now(), mixinKey, mid: Number.isFinite(mid) && mid > 0 ? Math.floor(mid) : 0 };
+    return cachedNavState;
+  }
+
+  function signWbiParams(params, mixinKey) {
+    const clean = { ...params, wts: String(Math.floor(Date.now() / 1000)) };
+    const keys = Object.keys(clean).sort();
+    const qs = keys
+      .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(clean[k]).replace(/[!'()*]/g, ''))}`)
+      .join('&');
+    if (!mixinKey) return qs;
+    const wRid = md5(qs + mixinKey);
+    return `${qs}&w_rid=${wRid}`;
+  }
+
   function parseVideoRefFromUrl(rawUrl) {
     if (!rawUrl) return null;
     let parsed;
     try {
       parsed = new URL(rawUrl, window.location.origin);
     } catch {
+      return null;
+    }
+    if (parsed.hostname.toLowerCase() === 'live.bilibili.com') {
       return null;
     }
     const pathMatch = parsed.pathname.match(/\/video\/(BV[0-9A-Za-z]+)/i);
@@ -146,18 +290,39 @@
 
     const pRaw = Number(parsed.searchParams.get('p') || '1');
     const p = Number.isFinite(pRaw) && pRaw >= 1 ? Math.floor(pRaw) : 1;
-    return { bvid, p };
+    return { kind: 'video', bvid, p };
   }
 
-  function getCurrentPageVideoRef() {
-    const fromUrl = parseVideoRefFromUrl(window.location.href);
-    if (fromUrl) return fromUrl;
+  function parseLiveRoomFromUrl(rawUrl) {
+    if (!rawUrl) return null;
+    let parsed;
+    try {
+      parsed = new URL(rawUrl, window.location.origin);
+    } catch {
+      return null;
+    }
+    if (parsed.hostname.toLowerCase() !== 'live.bilibili.com') {
+      return null;
+    }
+    const match = parsed.pathname.match(/^\/(?:blanc\/)?(\d+)/);
+    if (!match) return null;
+    const roomId = Number(match[1]);
+    if (!Number.isFinite(roomId) || roomId <= 0) return null;
+    return { kind: 'live', roomId: Math.floor(roomId) };
+  }
+
+  function getCurrentPageTargetRef() {
+    const liveRef = parseLiveRoomFromUrl(window.location.href);
+    if (liveRef) return liveRef;
+
+    const videoRef = parseVideoRefFromUrl(window.location.href);
+    if (videoRef) return videoRef;
 
     try {
       const state = window.__INITIAL_STATE__;
       if (state && typeof state.bvid === 'string' && /^BV[0-9A-Za-z]+$/i.test(state.bvid)) {
         const p = Number(state.p || 1);
-        return { bvid: state.bvid, p: Number.isFinite(p) && p >= 1 ? Math.floor(p) : 1 };
+        return { kind: 'video', bvid: state.bvid, p: Number.isFinite(p) && p >= 1 ? Math.floor(p) : 1 };
       }
     } catch {
       // ignore sandbox access issues
@@ -196,8 +361,7 @@
       const upos = candidates.filter((u) => isUposHost(u));
       const nonMcdn = candidates.filter((u) => !isUposHost(u) && !isMcdnHost(u));
       const mcdn = candidates.filter((u) => isMcdnHost(u));
-      const ordered = [...upos, ...nonMcdn, ...mcdn];
-      const unique = Array.from(new Set(ordered));
+      const unique = Array.from(new Set([...upos, ...nonMcdn, ...mcdn]));
       return { url: unique[0], backupUrls: unique.slice(1) };
     }
 
@@ -232,7 +396,6 @@
       return list;
     }
 
-    // 超出上限时按均匀步长采样，保证整段视频时间轴都有代表性弹幕
     const sampled = [];
     const step = list.length / MAX_DANMAKU_COUNT;
     for (let i = 0; i < MAX_DANMAKU_COUNT; i += 1) {
@@ -302,6 +465,7 @@
     return {
       v: 1,
       source: 'bilibili',
+      isLive: false,
       bvid: info.bvid || bvid,
       cid,
       p: actualP,
@@ -316,6 +480,148 @@
       backupUrls: picked.backupUrls,
       danmakuCount: danmaku.length,
       danmaku,
+    };
+  }
+
+  function pickBestLiveStream(streams) {
+    const candidates = [];
+    for (const stream of Array.isArray(streams) ? streams : []) {
+      const protocol = String(stream.protocol_name || '');
+      for (const fmt of Array.isArray(stream.format) ? stream.format : []) {
+        const formatName = String(fmt.format_name || '');
+        for (const codec of Array.isArray(fmt.codec) ? fmt.codec : []) {
+          const codecName = String(codec.codec_name || '');
+          const baseUrl = String(codec.base_url || '');
+          const currentQn = Number(codec.current_qn || 0);
+          const urlInfos = Array.isArray(codec.url_info) ? codec.url_info : [];
+          if (!baseUrl || !urlInfos.length) continue;
+
+          let score = 0;
+          if (protocol === 'http_hls') score += 100;
+          if (formatName === 'ts') score += 30;
+          else if (formatName === 'fmp4') score += 20;
+          if (codecName === 'avc') score += 15;
+
+          const urls = urlInfos
+            .filter((info) => info && info.host)
+            .map((info) => `${info.host}${baseUrl}${info.extra || ''}`);
+
+          candidates.push({ score, currentQn, urls });
+        }
+      }
+    }
+    candidates.sort((a, b) => b.score - a.score);
+    if (!candidates.length || !candidates[0].urls.length) {
+      return null;
+    }
+    return {
+      url: candidates[0].urls[0],
+      backupUrls: candidates[0].urls.slice(1),
+      quality: candidates[0].currentQn || 10000,
+    };
+  }
+
+  async function extractBiliLivePackage(rawRoomId, options = {}) {
+    const { includeDanmaku = true } = options;
+    const liveHeaders = { Referer: `https://live.bilibili.com/${rawRoomId}` };
+
+    const infoResp = await gmGetJSON(`https://api.live.bilibili.com/room/v1/Room/get_info?room_id=${rawRoomId}`, liveHeaders);
+    if (!infoResp || infoResp.code !== 0 || !infoResp.data) {
+      throw new Error((infoResp && infoResp.message) || '获取直播间信息失败');
+    }
+    const info = infoResp.data;
+    const roomId = Number(info.room_id || rawRoomId);
+    if (Number(info.live_status) !== 1) {
+      throw new Error('当前直播间未开播');
+    }
+
+    let author = '';
+    if (info.uid) {
+      try {
+        const masterResp = await gmGetJSON(`https://api.live.bilibili.com/live_user/v1/Master/info?uid=${info.uid}`, liveHeaders);
+        author = String(masterResp?.data?.info?.uname || '').trim();
+      } catch {
+        // non-fatal
+      }
+    }
+
+    const playResp = await gmGetJSON(
+      `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=${roomId}&protocol=0,1&format=0,1,2&codec=0,1&qn=10000&platform=web&ptype=8`,
+      liveHeaders,
+    );
+    if (!playResp || playResp.code !== 0) {
+      throw new Error((playResp && playResp.message) || '获取直播流地址失败');
+    }
+    const streams = playResp?.data?.playurl_info?.playurl?.stream || [];
+    const picked = pickBestLiveStream(streams);
+    if (!picked || !picked.url) {
+      throw new Error('未找到可用的直播流地址');
+    }
+
+    let danmuAuth;
+    let initialDanmaku = [];
+    if (includeDanmaku) {
+      // 仅提取当前直播间的只读弹幕流 token，绝不读取/外传 SESSDATA
+      try {
+        const nav = await getNavState();
+        const qs = signWbiParams({ id: String(roomId), type: '0' }, nav.mixinKey);
+        const dmInfoResp = await gmGetJSON(
+          `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${qs}`,
+          { Referer: `https://live.bilibili.com/${roomId}` },
+        );
+        const token = String(dmInfoResp?.data?.token || '').trim();
+        const hostObj = Array.isArray(dmInfoResp?.data?.host_list) ? dmInfoResp.data.host_list[0] : null;
+        if (token) {
+          let buvid = readCookieValue('buvid3');
+          if (!buvid) {
+            try {
+              const spi = await gmGetJSON('https://api.bilibili.com/x/frontend/finger/spi');
+              buvid = String(spi?.data?.b_3 || '').trim();
+            } catch {
+              // ignore
+            }
+          }
+          danmuAuth = {
+            token,
+            host: hostObj && hostObj.host ? String(hostObj.host) : 'broadcastlv.chat.bilibili.com',
+            port: hostObj && Number(hostObj.wss_port) > 0 ? Number(hostObj.wss_port) : 443,
+            buvid: buvid || undefined,
+            uid: nav.mid || 0,
+          };
+        }
+      } catch (err) {
+        console.warn('[OOPZ-BiliHelper] 获取直播弹幕通道失败，将仅复制直播画面:', err);
+      }
+
+      try {
+        const histResp = await gmGetJSON(
+          `https://api.live.bilibili.com/xlive/web-room/v1/dM/gethistory?roomid=${roomId}&room_type=0`,
+          liveHeaders,
+        );
+        const list = Array.isArray(histResp?.data?.room) ? histResp.data.room : [];
+        initialDanmaku = list
+          .map((m) => [0, 1, 16777215, 25, String(m?.text || '').trim()])
+          .filter((item) => item[4]);
+      } catch {
+        // non-fatal
+      }
+    }
+
+    return {
+      v: 1,
+      source: 'bilibili-live',
+      isLive: true,
+      roomId,
+      title: String(info.title || '').trim() || (author ? `${author} 的直播间` : `B站直播 ${roomId}`),
+      author,
+      cover: String(info.user_cover || info.keyframe || '').trim().replace(/^http:\/\//i, 'https://'),
+      quality: picked.quality,
+      qualityLabel: QUALITY_LABELS[picked.quality] || '直播',
+      url: picked.url,
+      backupUrls: picked.backupUrls,
+      danmuAuth,
+      danmakuCount: initialDanmaku.length,
+      danmaku: initialDanmaku,
     };
   }
 
@@ -344,8 +650,8 @@
   }
 
   async function runAction(action, targetRef, btnEl) {
-    if (!targetRef || !targetRef.bvid) {
-      showToast('未检测到 B 站视频', '请在视频播放页使用，或悬停视频卡片点击 OOPZ 按钮', 'error');
+    if (!targetRef || (!targetRef.bvid && !targetRef.roomId)) {
+      showToast('未检测到 B 站视频或直播', '请在视频播放页/直播间使用，或悬停卡片点击 OOPZ 按钮', 'error');
       return;
     }
 
@@ -357,37 +663,60 @@
 
     try {
       const includeDanmaku = action === 'package' || action === 'danmaku';
-      const pkg = await extractBiliVideoPackage(targetRef.bvid, targetRef.p, { includeDanmaku });
-      const displayTitle =
-        pkg.title && pkg.partTitle && pkg.partTitle !== pkg.title && pkg.p > 1
+      const pkg =
+        targetRef.kind === 'live'
+          ? await extractBiliLivePackage(targetRef.roomId, { includeDanmaku })
+          : await extractBiliVideoPackage(targetRef.bvid, targetRef.p, { includeDanmaku });
+
+      const displayTitle = pkg.isLive
+        ? pkg.title
+        : pkg.title && pkg.partTitle && pkg.partTitle !== pkg.title && pkg.p > 1
           ? `${pkg.title} - P${pkg.p} ${pkg.partTitle}`
           : pkg.title || pkg.partTitle || pkg.bvid;
 
       if (action === 'package') {
         await copyText(PACKAGE_PREFIX + JSON.stringify(pkg));
-        showToast(
-          '已复制 OOPZ 放映包',
-          `${displayTitle} · ${pkg.qualityLabel} · ${pkg.danmakuCount} 条弹幕`,
-          'success',
-          4200,
-        );
+        if (pkg.isLive) {
+          showToast(
+            '已复制 OOPZ 直播包',
+            `${displayTitle} · ${pkg.qualityLabel} · ${pkg.danmuAuth ? '含实时弹幕' : '仅直播画面'}`,
+            'success',
+            4200,
+          );
+        } else {
+          showToast(
+            '已复制 OOPZ 放映包',
+            `${displayTitle} · ${pkg.qualityLabel} · ${pkg.danmakuCount} 条弹幕`,
+            'success',
+            4200,
+          );
+        }
       } else if (action === 'url') {
         await copyText(pkg.url);
-        showToast('已复制视频直链', `${pkg.qualityLabel} · ${pkg.bvid}`, 'success');
+        showToast('已复制直链', `${pkg.qualityLabel} · ${pkg.isLive ? `房间 ${pkg.roomId}` : pkg.bvid}`, 'success');
       } else if (action === 'info') {
-        const infoObj = {
-          bvid: pkg.bvid,
-          cid: pkg.cid,
-          p: pkg.p,
-          title: displayTitle,
-          author: pkg.author,
-          cover: pkg.cover,
-          duration: pkg.duration,
-          quality: pkg.qualityLabel,
-          url: pkg.url,
-        };
+        const infoObj = pkg.isLive
+          ? {
+              roomId: pkg.roomId,
+              title: displayTitle,
+              author: pkg.author,
+              cover: pkg.cover,
+              quality: pkg.qualityLabel,
+              url: pkg.url,
+            }
+          : {
+              bvid: pkg.bvid,
+              cid: pkg.cid,
+              p: pkg.p,
+              title: displayTitle,
+              author: pkg.author,
+              cover: pkg.cover,
+              duration: pkg.duration,
+              quality: pkg.qualityLabel,
+              url: pkg.url,
+            };
         await copyText(JSON.stringify(infoObj, null, 2));
-        showToast('已复制视频信息 JSON', `${displayTitle}`, 'success');
+        showToast('已复制信息 JSON', `${displayTitle}`, 'success');
       } else if (action === 'danmaku') {
         await copyText(JSON.stringify(pkg.danmaku));
         showToast('已复制弹幕 JSON', `共 ${pkg.danmakuCount} 条`, 'success');
@@ -436,6 +765,9 @@
       cursor: pointer;
       white-space: nowrap;
       transition: transform 0.15s ease, filter 0.15s ease;
+    }
+    .oopz-bili-primary-btn.is-live {
+      background: linear-gradient(135deg, #fb7299 0%, #ff8fb1 100%);
     }
     .oopz-bili-primary-btn:hover:not(:disabled) {
       transform: translateY(-1px);
@@ -558,15 +890,21 @@
     }
   `);
 
-  function ensureVideoWidget() {
-    const isVideoPage = Boolean(getCurrentPageVideoRef());
+  function ensureWidget() {
+    const targetRef = getCurrentPageTargetRef();
     let widget = document.getElementById('oopz-bili-widget');
-    if (!isVideoPage) {
+    if (!targetRef) {
       if (widget) widget.style.display = 'none';
       return;
     }
+    const isLive = targetRef.kind === 'live';
     if (widget) {
       widget.style.display = 'flex';
+      const primaryBtn = widget.querySelector('.oopz-bili-primary-btn');
+      if (primaryBtn && !primaryBtn.disabled) {
+        primaryBtn.textContent = isLive ? '一键复制 OOPZ 直播包' : '一键复制 OOPZ 放映包';
+        primaryBtn.classList.toggle('is-live', isLive);
+      }
       const openLink = widget.querySelector('a[data-role="open-oopz"]');
       if (openLink) openLink.href = getOopzUrl();
       return;
@@ -581,17 +919,17 @@
     const urlBtn = document.createElement('button');
     urlBtn.type = 'button';
     urlBtn.textContent = '仅复制直链';
-    urlBtn.addEventListener('click', () => void runAction('url', getCurrentPageVideoRef(), urlBtn));
+    urlBtn.addEventListener('click', () => void runAction('url', getCurrentPageTargetRef(), urlBtn));
 
     const infoBtn = document.createElement('button');
     infoBtn.type = 'button';
-    infoBtn.textContent = '复制视频信息 JSON';
-    infoBtn.addEventListener('click', () => void runAction('info', getCurrentPageVideoRef(), infoBtn));
+    infoBtn.textContent = '复制信息 JSON';
+    infoBtn.addEventListener('click', () => void runAction('info', getCurrentPageTargetRef(), infoBtn));
 
     const dmBtn = document.createElement('button');
     dmBtn.type = 'button';
     dmBtn.textContent = '仅复制弹幕 JSON';
-    dmBtn.addEventListener('click', () => void runAction('danmaku', getCurrentPageVideoRef(), dmBtn));
+    dmBtn.addEventListener('click', () => void runAction('danmaku', getCurrentPageTargetRef(), dmBtn));
 
     const openLink = document.createElement('a');
     openLink.setAttribute('data-role', 'open-oopz');
@@ -607,9 +945,9 @@
 
     const primaryBtn = document.createElement('button');
     primaryBtn.type = 'button';
-    primaryBtn.className = 'oopz-bili-primary-btn';
-    primaryBtn.textContent = '一键复制 OOPZ 放映包';
-    primaryBtn.addEventListener('click', () => void runAction('package', getCurrentPageVideoRef(), primaryBtn));
+    primaryBtn.className = `oopz-bili-primary-btn ${isLive ? 'is-live' : ''}`;
+    primaryBtn.textContent = isLive ? '一键复制 OOPZ 直播包' : '一键复制 OOPZ 放映包';
+    primaryBtn.addEventListener('click', () => void runAction('package', getCurrentPageTargetRef(), primaryBtn));
 
     const toggleBtn = document.createElement('button');
     toggleBtn.type = 'button';
@@ -631,7 +969,7 @@
     hoverBtn.id = 'oopz-bili-card-btn';
     hoverBtn.type = 'button';
     hoverBtn.textContent = 'OOPZ';
-    hoverBtn.title = '一键复制该视频的 OOPZ 放映包（直链 + 信息 + 弹幕）';
+    hoverBtn.title = '一键复制该视频/直播的 OOPZ 放映包';
     document.body.appendChild(hoverBtn);
 
     let activeRef = null;
@@ -658,9 +996,10 @@
         if (!(target instanceof Element)) return;
         if (target.closest('#oopz-bili-widget') || target.closest('#oopz-bili-card-btn')) return;
 
-        const link = target.closest('a[href*="/video/BV"]');
+        const link = target.closest('a[href*="/video/BV"], a[href*="live.bilibili.com/"]');
         if (!link) return;
-        const ref = parseVideoRefFromUrl(link.getAttribute('href') || '');
+        const href = link.getAttribute('href') || '';
+        const ref = parseLiveRoomFromUrl(href) || parseVideoRefFromUrl(href);
         if (!ref) return;
 
         const rect = link.getBoundingClientRect();
@@ -668,6 +1007,7 @@
 
         if (hideTimer) window.clearTimeout(hideTimer);
         activeRef = ref;
+        hoverBtn.textContent = ref.kind === 'live' ? 'OOPZ 直播' : 'OOPZ';
         hoverBtn.style.left = `${Math.max(8, rect.left + 8)}px`;
         hoverBtn.style.top = `${Math.max(8, rect.top + 8)}px`;
         hoverBtn.style.display = 'block';
@@ -679,15 +1019,15 @@
   function registerMenuCommands() {
     if (typeof GM_registerMenuCommand !== 'function') return;
 
-    GM_registerMenuCommand('一键复制当前视频 OOPZ 放映包', () => {
-      void runAction('package', getCurrentPageVideoRef(), null);
+    GM_registerMenuCommand('一键复制当前视频/直播 OOPZ 包', () => {
+      void runAction('package', getCurrentPageTargetRef(), null);
     });
 
     GM_registerMenuCommand(`设置 OOPZ 网站地址 (当前: ${getOopzUrl()})`, () => {
       const next = window.prompt('请输入 OOPZ 网站地址：', getOopzUrl());
       if (next && /^https?:\/\//i.test(next.trim())) {
         GM_setValue(STORE_KEYS.oopzUrl, next.trim());
-        ensureVideoWidget();
+        ensureWidget();
         showToast('已更新 OOPZ 地址', next.trim(), 'success');
       }
     });
@@ -710,7 +1050,7 @@
     const onCheck = () => {
       if (window.location.href !== lastHref) {
         lastHref = window.location.href;
-        ensureVideoWidget();
+        ensureWidget();
       }
     };
     window.addEventListener('popstate', onCheck);
@@ -730,7 +1070,7 @@
   }
 
   registerMenuCommands();
-  ensureVideoWidget();
+  ensureWidget();
   setupCardHoverButton();
   watchRouteChanges();
 })();
