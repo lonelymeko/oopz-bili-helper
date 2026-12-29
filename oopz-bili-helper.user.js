@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         OOPZ B站放映室助手 (视频/直播直链 + 信息 + 弹幕)
 // @namespace    https://oopz.lonelymeko.top/
-// @version      1.3.2
-// @description  一键解析并复制 B 站视频(含 DASH 1080P/4K)或直播直链、房间信息与弹幕包 (OOPZ_BILI_V1)，并在 OOPZ 放映室提供免服务器流量的直连桥接
+// @version      1.4.0
+// @description  一键解析并复制 B 站视频/番剧(含 DASH 1080P/4K)或直播直链、信息与弹幕包 (OOPZ_BILI_V1)，并在 OOPZ 放映室提供免服务器流量的直连桥接
 // @author       lonelymeko
 // @license      MIT
 // @homepageURL  https://github.com/lonelymeko/oopz-bili-helper
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/lonelymeko/oopz-bili-helper/main/oopz-bili-helper.user.js
 // @updateURL    https://raw.githubusercontent.com/lonelymeko/oopz-bili-helper/main/oopz-bili-helper.user.js
 // @match        https://www.bilibili.com/video/*
+// @match        https://www.bilibili.com/bangumi/play/*
 // @match        https://www.bilibili.com/list/*
 // @match        https://www.bilibili.com/festival/*
 // @match        https://www.bilibili.com/*
@@ -40,7 +41,7 @@
   'use strict';
 
   const PACKAGE_PREFIX = 'OOPZ_BILI_V1:';
-  const BRIDGE_VERSION = '1.3.2';
+  const BRIDGE_VERSION = '1.4.0';
   const DEFAULT_OOPZ_URL = 'https://oopz.lonelymeko.top/';
 
   function isOfficialBiliCdnHost(hostname) {
@@ -406,15 +407,52 @@
     return { kind: 'live', roomId: Math.floor(roomId) };
   }
 
+  function parseBangumiRefFromUrl(rawUrl) {
+    if (!rawUrl) return null;
+    let parsed;
+    try {
+      parsed = new URL(rawUrl, window.location.origin);
+    } catch {
+      return null;
+    }
+    if (parsed.hostname.toLowerCase() === 'live.bilibili.com') {
+      return null;
+    }
+    const epMatch = parsed.pathname.match(/\/bangumi\/play\/ep(\d+)/i);
+    if (epMatch) {
+      const epId = Number(epMatch[1]);
+      if (Number.isFinite(epId) && epId > 0) {
+        return { kind: 'bangumi', epId: Math.floor(epId) };
+      }
+    }
+    const ssMatch = parsed.pathname.match(/\/bangumi\/play\/ss(\d+)/i);
+    if (ssMatch) {
+      const seasonId = Number(ssMatch[1]);
+      if (Number.isFinite(seasonId) && seasonId > 0) {
+        return { kind: 'bangumi', seasonId: Math.floor(seasonId) };
+      }
+    }
+    return null;
+  }
+
   function getCurrentPageTargetRef() {
     const liveRef = parseLiveRoomFromUrl(window.location.href);
     if (liveRef) return liveRef;
+
+    const bangumiRef = parseBangumiRefFromUrl(window.location.href);
+    if (bangumiRef) return bangumiRef;
 
     const videoRef = parseVideoRefFromUrl(window.location.href);
     if (videoRef) return videoRef;
 
     try {
       const state = window.__INITIAL_STATE__;
+      if (state && state.epInfo && Number(state.epInfo.id) > 0) {
+        return { kind: 'bangumi', epId: Math.floor(Number(state.epInfo.id)) };
+      }
+      if (state && state.mediaInfo && Number(state.mediaInfo.season_id) > 0) {
+        return { kind: 'bangumi', seasonId: Math.floor(Number(state.mediaInfo.season_id)) };
+      }
       if (state && typeof state.bvid === 'string' && /^BV[0-9A-Za-z]+$/i.test(state.bvid)) {
         const p = Number(state.p || 1);
         return { kind: 'video', bvid: state.bvid, p: Number.isFinite(p) && p >= 1 ? Math.floor(p) : 1 };
@@ -592,6 +630,84 @@
     return pickBestStreamUrl(primary, backups, preferUpos);
   }
 
+  function buildDashQualitiesFromData(data, fallbackDuration) {
+    if (!data || !data.dash) return [];
+    const dash = data.dash;
+    const acceptQuality = Array.isArray(data.accept_quality)
+      ? data.accept_quality.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0)
+      : [];
+    const acceptDescription = Array.isArray(data.accept_description) ? data.accept_description : [];
+    const descMap = {};
+    acceptQuality.forEach((code, idx) => {
+      if (acceptDescription[idx]) descMap[code] = String(acceptDescription[idx]);
+    });
+
+    const preferUpos = getPreferUpos();
+    const rawAudios = Array.isArray(dash.audio) ? dash.audio : [];
+    const audioCandidates = rawAudios
+      .map((track) => {
+        const picked = pickDashTrackUrl(track, preferUpos);
+        const sb = extractSegmentBase(track);
+        if (!picked.url || !sb) return null;
+        const isMcdn = isMcdnHost(picked.url);
+        return {
+          track,
+          url: picked.url,
+          sb,
+          score: (isMcdn ? 0 : 1000000) + Number(track.bandwidth || 0),
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.score - a.score);
+
+    const bestAudio = audioCandidates[0];
+    if (!bestAudio) return [];
+
+    // 按清晰度分组：优先 AVC (codecId=7 / avc1) 保证所有浏览器 MSE 可解，其次 HEVC/AV1
+    const rawVideos = Array.isArray(dash.video) ? dash.video : [];
+    const bestByQn = new Map();
+    for (const track of rawVideos) {
+      const qn = Number(track.id || 0);
+      if (!qn) continue;
+      const picked = pickDashTrackUrl(track, preferUpos);
+      const sb = extractSegmentBase(track);
+      if (!picked.url || !sb) continue;
+      const codecs = String(track.codecs || '');
+      const isAvc = Number(track.codecid) === 7 || codecs.startsWith('avc1');
+      const isHevc = Number(track.codecid) === 12 || codecs.startsWith('hev1') || codecs.startsWith('hvc1');
+      const isMcdn = isMcdnHost(picked.url);
+      const score = (isAvc ? 10000000 : isHevc ? 5000000 : 1000000) + (isMcdn ? 0 : 500000) + Number(track.bandwidth || 0);
+      const prev = bestByQn.get(qn);
+      if (!prev || score > prev.score) {
+        bestByQn.set(qn, { track, url: picked.url, sb, score });
+      }
+    }
+
+    const duration = Number(dash.duration || fallbackDuration || 0);
+    const out = [];
+    for (const [qn, entry] of bestByQn.entries()) {
+      const baseLabel = formatQnLabel(qn, descMap);
+      const label = `${baseLabel} (DASH)`;
+      const dashUrl = buildBiliDashUrl({
+        videoUrl: entry.url,
+        audioUrl: bestAudio.url,
+        videoCodec: String(entry.track.codecs || 'avc1.640028'),
+        audioCodec: String(bestAudio.track.codecs || 'mp4a.40.2'),
+        videoMime: String(entry.track.mimeType || entry.track.mime_type || 'video/mp4'),
+        audioMime: String(bestAudio.track.mimeType || bestAudio.track.mime_type || 'audio/mp4'),
+        videoInitRange: entry.sb.initRange,
+        videoIndexRange: entry.sb.indexRange,
+        audioInitRange: bestAudio.sb.initRange,
+        audioIndexRange: bestAudio.sb.indexRange,
+        duration,
+        qn,
+        label,
+      });
+      out.push({ qn, label, url: dashUrl, backupUrls: [] });
+    }
+    return out.sort((a, b) => b.qn - a.qn);
+  }
+
   async function fetchVideoDashQualities(bvid, cid, fallbackDuration) {
     try {
       const resp = await gmGetJSON(
@@ -600,85 +716,144 @@
       if (!resp || resp.code !== 0 || !resp.data || !resp.data.dash) {
         return [];
       }
-      const data = resp.data;
-      const dash = data.dash;
-      const acceptQuality = Array.isArray(data.accept_quality)
-        ? data.accept_quality.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0)
-        : [];
-      const acceptDescription = Array.isArray(data.accept_description) ? data.accept_description : [];
-      const descMap = {};
-      acceptQuality.forEach((code, idx) => {
-        if (acceptDescription[idx]) descMap[code] = String(acceptDescription[idx]);
-      });
-
-      const preferUpos = getPreferUpos();
-      const rawAudios = Array.isArray(dash.audio) ? dash.audio : [];
-      const audioCandidates = rawAudios
-        .map((track) => {
-          const picked = pickDashTrackUrl(track, preferUpos);
-          const sb = extractSegmentBase(track);
-          if (!picked.url || !sb) return null;
-          const isMcdn = isMcdnHost(picked.url);
-          return {
-            track,
-            url: picked.url,
-            sb,
-            score: (isMcdn ? 0 : 1000000) + Number(track.bandwidth || 0),
-          };
-        })
-        .filter(Boolean)
-        .sort((a, b) => b.score - a.score);
-
-      const bestAudio = audioCandidates[0];
-      if (!bestAudio) return [];
-
-      // 按清晰度分组：优先 AVC (codecId=7 / avc1) 保证所有浏览器 MSE 可解，其次 HEVC/AV1
-      const rawVideos = Array.isArray(dash.video) ? dash.video : [];
-      const bestByQn = new Map();
-      for (const track of rawVideos) {
-        const qn = Number(track.id || 0);
-        if (!qn) continue;
-        const picked = pickDashTrackUrl(track, preferUpos);
-        const sb = extractSegmentBase(track);
-        if (!picked.url || !sb) continue;
-        const codecs = String(track.codecs || '');
-        const isAvc = Number(track.codecid) === 7 || codecs.startsWith('avc1');
-        const isHevc = Number(track.codecid) === 12 || codecs.startsWith('hev1') || codecs.startsWith('hvc1');
-        const isMcdn = isMcdnHost(picked.url);
-        const score = (isAvc ? 10000000 : isHevc ? 5000000 : 1000000) + (isMcdn ? 0 : 500000) + Number(track.bandwidth || 0);
-        const prev = bestByQn.get(qn);
-        if (!prev || score > prev.score) {
-          bestByQn.set(qn, { track, url: picked.url, sb, score });
-        }
-      }
-
-      const duration = Number(dash.duration || fallbackDuration || 0);
-      const out = [];
-      for (const [qn, entry] of bestByQn.entries()) {
-        const baseLabel = formatQnLabel(qn, descMap);
-        const label = `${baseLabel} (DASH)`;
-        const dashUrl = buildBiliDashUrl({
-          videoUrl: entry.url,
-          audioUrl: bestAudio.url,
-          videoCodec: String(entry.track.codecs || 'avc1.640028'),
-          audioCodec: String(bestAudio.track.codecs || 'mp4a.40.2'),
-          videoMime: String(entry.track.mimeType || entry.track.mime_type || 'video/mp4'),
-          audioMime: String(bestAudio.track.mimeType || bestAudio.track.mime_type || 'audio/mp4'),
-          videoInitRange: entry.sb.initRange,
-          videoIndexRange: entry.sb.indexRange,
-          audioInitRange: bestAudio.sb.initRange,
-          audioIndexRange: bestAudio.sb.indexRange,
-          duration,
-          qn,
-          label,
-        });
-        out.push({ qn, label, url: dashUrl, backupUrls: [] });
-      }
-      return out.sort((a, b) => b.qn - a.qn);
+      return buildDashQualitiesFromData(resp.data, fallbackDuration);
     } catch (err) {
       console.warn('[OOPZ-BiliHelper] DASH 抓取失败，将回退 HTML5 MP4:', err);
       return [];
     }
+  }
+
+  async function fetchBangumiPlayUrlMp4(epId, cid, qn) {
+    const resp = await gmGetJSON(
+      `https://api.bilibili.com/pgc/player/web/playurl?ep_id=${epId}&cid=${cid}&qn=${qn}&fnver=0&fnval=1&platform=html5&high_quality=1`,
+    );
+    const playData = resp && resp.code === 0 ? resp.result || resp.data : null;
+    if (!playData) return null;
+    const durl = Array.isArray(playData.durl) && playData.durl.length > 0 ? playData.durl[0] : null;
+    if (!durl || !durl.url) return null;
+    const picked = pickBestStreamUrl(durl.url, durl.backup_url, getPreferUpos());
+    const quality = Number(playData.quality || qn);
+    const acceptQuality = Array.isArray(playData.accept_quality)
+      ? playData.accept_quality.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0)
+      : [];
+    const acceptDescription = Array.isArray(playData.accept_description) ? playData.accept_description : [];
+    const descMap = {};
+    acceptQuality.forEach((code, idx) => {
+      if (acceptDescription[idx]) descMap[code] = String(acceptDescription[idx]);
+    });
+    return {
+      quality,
+      label: formatQnLabel(quality, descMap),
+      url: picked.url,
+      backupUrls: picked.backupUrls,
+      isPreview: Number(playData.is_preview) === 1,
+    };
+  }
+
+  async function extractBiliBangumiPackage(ref, options = {}) {
+    const { includeDanmaku = true } = options;
+    const seasonQuery = ref.epId ? `ep_id=${ref.epId}` : `season_id=${ref.seasonId}`;
+    const seasonResp = await gmGetJSON(`https://api.bilibili.com/pgc/view/web/season?${seasonQuery}`);
+    if (!seasonResp || seasonResp.code !== 0 || !seasonResp.result) {
+      throw new Error((seasonResp && seasonResp.message) || '获取番剧信息失败');
+    }
+    const season = seasonResp.result;
+    const allEpisodes = [];
+    if (Array.isArray(season.episodes)) {
+      allEpisodes.push(...season.episodes);
+    }
+    if (Array.isArray(season.section)) {
+      for (const sec of season.section) {
+        if (sec && Array.isArray(sec.episodes)) {
+          allEpisodes.push(...sec.episodes);
+        }
+      }
+    }
+    const ep =
+      (ref.epId ? allEpisodes.find((item) => Number(item.id) === Number(ref.epId)) : null) ||
+      allEpisodes[0];
+    if (!ep || !ep.cid) {
+      throw new Error('未能获取到番剧当前分集的 cid');
+    }
+
+    const epId = Number(ep.id || ref.epId || 0);
+    const cid = Number(ep.cid);
+    const rawDuration = Number(ep.duration || 0);
+    const fallbackDuration = rawDuration > 100000 ? Math.round(rawDuration / 1000) : rawDuration;
+
+    const [dashResp, mp4Result] = await Promise.all([
+      gmGetJSON(
+        `https://api.bilibili.com/pgc/player/web/playurl?ep_id=${epId}&cid=${cid}&qn=127&fnver=0&fnval=4048&fourk=1`,
+      ).catch(() => null),
+      fetchBangumiPlayUrlMp4(epId, cid, 80).catch(() => null),
+    ]);
+
+    const dashData = dashResp && dashResp.code === 0 ? dashResp.result || dashResp.data : null;
+    if (dashData && Number(dashData.drm_type) > 0) {
+      throw new Error('该番剧启用了 DRM 版权加密，暂不支持在放映室明文 MSE 播放');
+    }
+
+    const isPreview = Boolean((dashData && Number(dashData.is_preview) === 1) || (mp4Result && mp4Result.isPreview));
+    const dashQualities = buildDashQualitiesFromData(dashData, fallbackDuration);
+    const byQn = new Map();
+    for (const item of dashQualities) {
+      byQn.set(item.qn, item);
+    }
+    if (mp4Result && mp4Result.url) {
+      byQn.set(mp4Result.quality, {
+        qn: mp4Result.quality,
+        label: `${mp4Result.label} (MP4直连)`,
+        url: mp4Result.url,
+        backupUrls: mp4Result.backupUrls,
+      });
+    }
+
+    const qualities = Array.from(byQn.values()).sort((a, b) => b.qn - a.qn);
+    if (!qualities.length) {
+      const msg = dashResp && dashResp.message ? dashResp.message : '可能需要登录 B 站账号或该剧集受地区/权限限制';
+      throw new Error(`未能解析出番剧播放流（${msg}）`);
+    }
+
+    const preferredQn = getPreferredQn();
+    const chosen =
+      preferredQn > 0
+        ? qualities.find((item) => item.qn === preferredQn) || qualities[0]
+        : qualities[0];
+    const danmaku = includeDanmaku ? await fetchDanmakuTuples(cid) : [];
+
+    const seasonTitle = String(season.season_title || season.title || '').trim();
+    const epNumTitle = String(ep.title || '').trim();
+    const epLongTitle = String(ep.long_title || '').trim();
+    const epLabel = epNumTitle
+      ? /^\d+$/.test(epNumTitle)
+        ? `第${epNumTitle}话${epLongTitle ? ` ${epLongTitle}` : ''}`
+        : `${epNumTitle}${epLongTitle ? ` ${epLongTitle}` : ''}`
+      : epLongTitle;
+    const fullTitle = [seasonTitle, epLabel].filter(Boolean).join(' ') || String(ep.share_copy || '').trim() || `ep${epId}`;
+
+    return {
+      v: 1,
+      source: 'bilibili',
+      isLive: false,
+      isBangumi: true,
+      isPreview,
+      epId,
+      seasonId: Number(season.season_id || ref.seasonId || 0) || undefined,
+      bvid: String(ep.bvid || '').trim() || `ep${epId}`,
+      cid,
+      p: 1,
+      title: isPreview ? `[试看] ${fullTitle}` : fullTitle,
+      author: seasonTitle || 'B站番剧',
+      cover: String(ep.cover || season.cover || '').trim().replace(/^http:\/\//i, 'https://'),
+      duration: Number((dashData && dashData.dash && dashData.dash.duration) || fallbackDuration || 0),
+      quality: chosen.qn,
+      qualityLabel: chosen.label,
+      url: chosen.url,
+      backupUrls: chosen.backupUrls,
+      qualities,
+      danmakuCount: danmaku.length,
+      danmaku,
+    };
   }
 
   async function extractBiliVideoPackage(bvid, pageNum = 1, options = {}) {
@@ -988,8 +1163,8 @@
   }
 
   async function runAction(action, targetRef, btnEl) {
-    if (!targetRef || (!targetRef.bvid && !targetRef.roomId)) {
-      showToast('未检测到 B 站视频或直播', '请在视频播放页/直播间使用，或悬停卡片点击 OOPZ 按钮', 'error');
+    if (!targetRef || (!targetRef.bvid && !targetRef.roomId && !targetRef.epId && !targetRef.seasonId)) {
+      showToast('未检测到 B 站视频、番剧或直播', '请在视频/番剧播放页或直播间使用，或悬停卡片点击 OOPZ 按钮', 'error');
       return;
     }
 
@@ -1004,7 +1179,9 @@
       const pkg =
         targetRef.kind === 'live'
           ? await extractBiliLivePackage(targetRef.roomId, { includeDanmaku })
-          : await extractBiliVideoPackage(targetRef.bvid, targetRef.p, { includeDanmaku });
+          : targetRef.kind === 'bangumi'
+            ? await extractBiliBangumiPackage(targetRef, { includeDanmaku })
+            : await extractBiliVideoPackage(targetRef.bvid, targetRef.p, { includeDanmaku });
 
       const displayTitle = pkg.isLive
         ? pkg.title
@@ -1019,6 +1196,13 @@
           showToast(
             '已复制 OOPZ 直播包',
             `${displayTitle} · ${pkg.qualityLabel}${qCountNote} · ${pkg.danmuAuth ? '含实时弹幕' : '仅直播画面'}`,
+            'success',
+            4200,
+          );
+        } else if (pkg.isBangumi) {
+          showToast(
+            pkg.isPreview ? '已复制 OOPZ 番剧包（试看）' : '已复制 OOPZ 番剧包',
+            `${displayTitle} · ${pkg.qualityLabel}${qCountNote} · ${pkg.danmakuCount} 条弹幕`,
             'success',
             4200,
           );
@@ -1107,6 +1291,9 @@
     }
     .oopz-bili-primary-btn.is-live {
       background: linear-gradient(135deg, #fb7299 0%, #ff8fb1 100%);
+    }
+    .oopz-bili-primary-btn.is-bangumi {
+      background: linear-gradient(135deg, #7c5cff 0%, #00aeec 100%);
     }
     .oopz-bili-primary-btn:hover:not(:disabled) {
       transform: translateY(-1px);
@@ -1237,12 +1424,19 @@
       return;
     }
     const isLive = targetRef.kind === 'live';
+    const isBangumi = targetRef.kind === 'bangumi';
+    const primaryLabel = isLive
+      ? '一键复制 OOPZ 直播包'
+      : isBangumi
+        ? '一键复制 OOPZ 番剧包'
+        : '一键复制 OOPZ 放映包';
     if (widget) {
       widget.style.display = 'flex';
       const primaryBtn = widget.querySelector('.oopz-bili-primary-btn');
       if (primaryBtn && !primaryBtn.disabled) {
-        primaryBtn.textContent = isLive ? '一键复制 OOPZ 直播包' : '一键复制 OOPZ 放映包';
+        primaryBtn.textContent = primaryLabel;
         primaryBtn.classList.toggle('is-live', isLive);
+        primaryBtn.classList.toggle('is-bangumi', isBangumi);
       }
       const openLink = widget.querySelector('a[data-role="open-oopz"]');
       if (openLink) openLink.href = getOopzUrl();
@@ -1284,8 +1478,8 @@
 
     const primaryBtn = document.createElement('button');
     primaryBtn.type = 'button';
-    primaryBtn.className = `oopz-bili-primary-btn ${isLive ? 'is-live' : ''}`;
-    primaryBtn.textContent = isLive ? '一键复制 OOPZ 直播包' : '一键复制 OOPZ 放映包';
+    primaryBtn.className = `oopz-bili-primary-btn ${isLive ? 'is-live' : isBangumi ? 'is-bangumi' : ''}`;
+    primaryBtn.textContent = primaryLabel;
     primaryBtn.addEventListener('click', () => void runAction('package', getCurrentPageTargetRef(), primaryBtn));
 
     const toggleBtn = document.createElement('button');
@@ -1335,10 +1529,10 @@
         if (!(target instanceof Element)) return;
         if (target.closest('#oopz-bili-widget') || target.closest('#oopz-bili-card-btn')) return;
 
-        const link = target.closest('a[href*="/video/BV"], a[href*="live.bilibili.com/"]');
+        const link = target.closest('a[href*="/video/BV"], a[href*="/bangumi/play/"], a[href*="live.bilibili.com/"]');
         if (!link) return;
         const href = link.getAttribute('href') || '';
-        const ref = parseLiveRoomFromUrl(href) || parseVideoRefFromUrl(href);
+        const ref = parseLiveRoomFromUrl(href) || parseBangumiRefFromUrl(href) || parseVideoRefFromUrl(href);
         if (!ref) return;
 
         const rect = link.getBoundingClientRect();
@@ -1346,7 +1540,7 @@
 
         if (hideTimer) window.clearTimeout(hideTimer);
         activeRef = ref;
-        hoverBtn.textContent = ref.kind === 'live' ? 'OOPZ 直播' : 'OOPZ';
+        hoverBtn.textContent = ref.kind === 'live' ? 'OOPZ 直播' : ref.kind === 'bangumi' ? 'OOPZ 番剧' : 'OOPZ';
         hoverBtn.style.left = `${Math.max(8, rect.left + 8)}px`;
         hoverBtn.style.top = `${Math.max(8, rect.top + 8)}px`;
         hoverBtn.style.display = 'block';
