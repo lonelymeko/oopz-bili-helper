@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         OOPZ B站放映室助手 (视频/直播直链 + 信息 + 弹幕)
 // @namespace    https://oopz.lonelymeko.top/
-// @version      1.2.0
-// @description  一键解析并复制 B 站视频或直播直链、房间信息与弹幕包 (OOPZ_BILI_V1)，无缝粘贴到 OOPZ 放映室同步播放与展示弹幕
+// @version      1.3.0
+// @description  一键解析并复制 B 站视频(含 DASH 1080P/4K)或直播直链、房间信息与弹幕包 (OOPZ_BILI_V1)，并在 OOPZ 放映室提供免服务器流量的直连桥接
 // @author       lonelymeko
 // @license      MIT
 // @homepageURL  https://github.com/lonelymeko/oopz-bili-helper
@@ -17,6 +17,9 @@
 // @match        https://search.bilibili.com/*
 // @match        https://space.bilibili.com/*
 // @match        https://t.bilibili.com/*
+// @match        https://oopz.lonelymeko.top/*
+// @match        http://localhost:*/*
+// @match        http://127.0.0.1:*/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setClipboard
 // @grant        GM_addStyle
@@ -26,6 +29,10 @@
 // @connect      api.bilibili.com
 // @connect      api.live.bilibili.com
 // @connect      comment.bilibili.com
+// @connect      bilivideo.com
+// @connect      bilivideo.cn
+// @connect      akamaized.net
+// @connect      hdslb.com
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -33,7 +40,81 @@
   'use strict';
 
   const PACKAGE_PREFIX = 'OOPZ_BILI_V1:';
+  const BRIDGE_VERSION = '1.3.0';
   const DEFAULT_OOPZ_URL = 'https://oopz.lonelymeko.top/';
+
+  function isAllowedBiliCdnUrl(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+      if (host === 'bilivideo.com' || host.endsWith('.bilivideo.com')) return true;
+      if (host === 'bilivideo.cn' || host.endsWith('.bilivideo.cn')) return true;
+      if (host === 'hdslb.com' || host.endsWith('.hdslb.com')) return true;
+      if (host.startsWith('upos-') && host.endsWith('.akamaized.net')) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  // 在 OOPZ 站点页面上仅启动只读 B 站 CDN 直连桥接（带 Referer: bilibili.com），
+  // 让放映室可以直接在用户本机播放 1080P/4K DASH，不消耗服务器带宽。
+  if (!window.location.hostname.toLowerCase().endsWith('bilibili.com')) {
+    document.documentElement.dataset.oopzBiliBridge = BRIDGE_VERSION;
+    window.addEventListener('message', (event) => {
+      if (event.source !== window) return;
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'OOPZ_BILI_BRIDGE_PING') {
+        window.postMessage({ type: 'OOPZ_BILI_BRIDGE_READY', version: BRIDGE_VERSION }, window.location.origin);
+        return;
+      }
+      if (msg.type !== 'OOPZ_BILI_FETCH_REQ') return;
+      const { id, url, range } = msg;
+      if (!id || typeof url !== 'string' || !isAllowedBiliCdnUrl(url)) {
+        window.postMessage(
+          { type: 'OOPZ_BILI_FETCH_RES', id, ok: false, status: 400, error: 'blocked non-bilibili url' },
+          window.location.origin,
+        );
+        return;
+      }
+      const headers = { Referer: 'https://www.bilibili.com/' };
+      if (typeof range === 'string' && range.trim()) {
+        headers.Range = range.trim();
+      }
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url,
+        responseType: 'arraybuffer',
+        timeout: 25000,
+        headers,
+        onload(resp) {
+          const ok = resp.status >= 200 && resp.status < 300;
+          const buf = resp.response instanceof ArrayBuffer ? resp.response : new ArrayBuffer(0);
+          window.postMessage(
+            { type: 'OOPZ_BILI_FETCH_RES', id, ok, status: resp.status, buffer: buf, error: ok ? '' : `HTTP ${resp.status}` },
+            window.location.origin,
+            [buf],
+          );
+        },
+        onerror() {
+          window.postMessage(
+            { type: 'OOPZ_BILI_FETCH_RES', id, ok: false, status: 0, error: 'network error' },
+            window.location.origin,
+          );
+        },
+        ontimeout() {
+          window.postMessage(
+            { type: 'OOPZ_BILI_FETCH_RES', id, ok: false, status: 504, error: 'timeout' },
+            window.location.origin,
+          );
+        },
+      });
+    });
+    window.postMessage({ type: 'OOPZ_BILI_BRIDGE_READY', version: BRIDGE_VERSION }, window.location.origin);
+    return;
+  }
   const MAX_DANMAKU_COUNT = 6000;
   const QUALITY_LABELS = {
     10000: '原画',
@@ -467,6 +548,128 @@
     };
   }
 
+  function buildBiliDashUrl(params) {
+    const qs = new URLSearchParams();
+    qs.set('v', params.videoUrl);
+    qs.set('a', params.audioUrl);
+    qs.set('vc', params.videoCodec || 'avc1.640028');
+    qs.set('ac', params.audioCodec || 'mp4a.40.2');
+    qs.set('vm', params.videoMime || 'video/mp4');
+    qs.set('am', params.audioMime || 'audio/mp4');
+    qs.set('vr', params.videoInitRange);
+    qs.set('vi', params.videoIndexRange);
+    qs.set('ar', params.audioInitRange);
+    qs.set('ai', params.audioIndexRange);
+    if (params.duration > 0) qs.set('d', String(Math.round(params.duration)));
+    if (params.qn > 0) qs.set('qn', String(params.qn));
+    if (params.label) qs.set('ql', params.label);
+    return `bili-dash://play?${qs.toString()}`;
+  }
+
+  function extractSegmentBase(track) {
+    const sb = track && (track.SegmentBase || track.segment_base);
+    if (!sb) return null;
+    const initRange = String(sb.Initialization || sb.initialization || '').trim();
+    const indexRange = String(sb.indexRange || sb.index_range || '').trim();
+    if (!initRange || !indexRange) return null;
+    return { initRange, indexRange };
+  }
+
+  function pickDashTrackUrl(track, preferUpos) {
+    const primary = track && (track.baseUrl || track.base_url || '');
+    const backups = track && (track.backupUrl || track.backup_url || []);
+    return pickBestStreamUrl(primary, backups, preferUpos);
+  }
+
+  async function fetchVideoDashQualities(bvid, cid, fallbackDuration) {
+    try {
+      const resp = await gmGetJSON(
+        `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}&qn=127&fnval=4048&fourk=1`,
+      );
+      if (!resp || resp.code !== 0 || !resp.data || !resp.data.dash) {
+        return [];
+      }
+      const data = resp.data;
+      const dash = data.dash;
+      const acceptQuality = Array.isArray(data.accept_quality)
+        ? data.accept_quality.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0)
+        : [];
+      const acceptDescription = Array.isArray(data.accept_description) ? data.accept_description : [];
+      const descMap = {};
+      acceptQuality.forEach((code, idx) => {
+        if (acceptDescription[idx]) descMap[code] = String(acceptDescription[idx]);
+      });
+
+      const preferUpos = getPreferUpos();
+      const rawAudios = Array.isArray(dash.audio) ? dash.audio : [];
+      const audioCandidates = rawAudios
+        .map((track) => {
+          const picked = pickDashTrackUrl(track, preferUpos);
+          const sb = extractSegmentBase(track);
+          if (!picked.url || !sb) return null;
+          const isMcdn = isMcdnHost(picked.url);
+          return {
+            track,
+            url: picked.url,
+            sb,
+            score: (isMcdn ? 0 : 1000000) + Number(track.bandwidth || 0),
+          };
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.score - a.score);
+
+      const bestAudio = audioCandidates[0];
+      if (!bestAudio) return [];
+
+      // 按清晰度分组：优先 AVC (codecId=7 / avc1) 保证所有浏览器 MSE 可解，其次 HEVC/AV1
+      const rawVideos = Array.isArray(dash.video) ? dash.video : [];
+      const bestByQn = new Map();
+      for (const track of rawVideos) {
+        const qn = Number(track.id || 0);
+        if (!qn) continue;
+        const picked = pickDashTrackUrl(track, preferUpos);
+        const sb = extractSegmentBase(track);
+        if (!picked.url || !sb) continue;
+        const codecs = String(track.codecs || '');
+        const isAvc = Number(track.codecid) === 7 || codecs.startsWith('avc1');
+        const isHevc = Number(track.codecid) === 12 || codecs.startsWith('hev1') || codecs.startsWith('hvc1');
+        const isMcdn = isMcdnHost(picked.url);
+        const score = (isAvc ? 10000000 : isHevc ? 5000000 : 1000000) + (isMcdn ? 0 : 500000) + Number(track.bandwidth || 0);
+        const prev = bestByQn.get(qn);
+        if (!prev || score > prev.score) {
+          bestByQn.set(qn, { track, url: picked.url, sb, score });
+        }
+      }
+
+      const duration = Number(dash.duration || fallbackDuration || 0);
+      const out = [];
+      for (const [qn, entry] of bestByQn.entries()) {
+        const baseLabel = formatQnLabel(qn, descMap);
+        const label = `${baseLabel} (DASH)`;
+        const dashUrl = buildBiliDashUrl({
+          videoUrl: entry.url,
+          audioUrl: bestAudio.url,
+          videoCodec: String(entry.track.codecs || 'avc1.640028'),
+          audioCodec: String(bestAudio.track.codecs || 'mp4a.40.2'),
+          videoMime: String(entry.track.mimeType || entry.track.mime_type || 'video/mp4'),
+          audioMime: String(bestAudio.track.mimeType || bestAudio.track.mime_type || 'audio/mp4'),
+          videoInitRange: entry.sb.initRange,
+          videoIndexRange: entry.sb.indexRange,
+          audioInitRange: bestAudio.sb.initRange,
+          audioIndexRange: bestAudio.sb.indexRange,
+          duration,
+          qn,
+          label,
+        });
+        out.push({ qn, label, url: dashUrl, backupUrls: [] });
+      }
+      return out.sort((a, b) => b.qn - a.qn);
+    } catch (err) {
+      console.warn('[OOPZ-BiliHelper] DASH 抓取失败，将回退 HTML5 MP4:', err);
+      return [];
+    }
+  }
+
   async function extractBiliVideoPackage(bvid, pageNum = 1, options = {}) {
     const { includeDanmaku = true } = options;
     const viewResp = await gmGetJSON(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`);
@@ -485,34 +688,41 @@
     }
 
     const realBvid = info.bvid || bvid;
-    // 先按高档位请求一次，拿到 HTML5 最高可用直链以及 accept_quality 列表
-    const first = await fetchVideoPlayUrlForQn(realBvid, cid, 116);
+    const duration = Number(pageObj ? pageObj.duration : info.duration) || 0;
+
+    // 并行抓取 DASH（含 1080P/1080P60/4K）与 HTML5 单轨 MP4（免 Referer 720P/360P）
+    const [dashQualities, mp4FirstResult] = await Promise.all([
+      fetchVideoDashQualities(realBvid, cid, duration),
+      fetchVideoPlayUrlForQn(realBvid, cid, 80).catch(() => null),
+    ]);
+
     const byQn = new Map();
-    if (first.url) {
-      byQn.set(first.quality, {
-        qn: first.quality,
-        label: first.label,
-        url: first.url,
-        backupUrls: first.backupUrls,
-      });
+    // 1) 高清 DASH 档位（>=80 必然只有 DASH；<=64 如果 MP4 没给到也可由 DASH 补齐）
+    for (const item of dashQualities) {
+      byQn.set(item.qn, item);
     }
 
-    // 并行拉取其他 HTML5 MP4 可用清晰度档位（通常 2~3 个），供 OOPZ 导入时自由切换
-    const extraQns = Array.from(
-      new Set(first.acceptQuality.filter((code) => code <= 80 && code !== first.quality)),
-    )
-      .sort((a, b) => b - a)
-      .slice(0, 4);
-
-    if (extraQns.length > 0) {
-      const results = await Promise.allSettled(extraQns.map((code) => fetchVideoPlayUrlForQn(realBvid, cid, code)));
-      for (const res of results) {
-        if (res.status !== 'fulfilled' || !res.value || !res.value.url) continue;
-        const item = res.value;
-        if (!byQn.has(item.quality)) {
+    // 2) HTML5 单轨 MP4 档位（720P / 360P 免 Referer，优先于同 qn 的 DASH）
+    if (mp4FirstResult && mp4FirstResult.url) {
+      byQn.set(mp4FirstResult.quality, {
+        qn: mp4FirstResult.quality,
+        label: `${mp4FirstResult.label} (MP4直连)`,
+        url: mp4FirstResult.url,
+        backupUrls: mp4FirstResult.backupUrls,
+      });
+      const extraMp4Qns = Array.from(
+        new Set(mp4FirstResult.acceptQuality.filter((code) => code <= 80 && code !== mp4FirstResult.quality)),
+      )
+        .sort((a, b) => b - a)
+        .slice(0, 3);
+      if (extraMp4Qns.length > 0) {
+        const extraRes = await Promise.allSettled(extraMp4Qns.map((code) => fetchVideoPlayUrlForQn(realBvid, cid, code)));
+        for (const res of extraRes) {
+          if (res.status !== 'fulfilled' || !res.value || !res.value.url) continue;
+          const item = res.value;
           byQn.set(item.quality, {
             qn: item.quality,
-            label: formatQnLabel(item.quality, first.descMap),
+            label: `${formatQnLabel(item.quality, mp4FirstResult.descMap)} (MP4直连)`,
             url: item.url,
             backupUrls: item.backupUrls,
           });
@@ -521,6 +731,10 @@
     }
 
     const qualities = Array.from(byQn.values()).sort((a, b) => b.qn - a.qn);
+    if (!qualities.length) {
+      throw new Error('未能解析出任何可播放的视频直链（可能需要登录或属于受限视频）');
+    }
+
     const preferredQn = getPreferredQn();
     const chosen =
       preferredQn > 0
@@ -539,7 +753,7 @@
       partTitle: partTitle || undefined,
       author: info.owner && info.owner.name ? String(info.owner.name).trim() : '',
       cover: String(info.pic || '').trim().replace(/^http:\/\//i, 'https://'),
-      duration: Number(pageObj ? pageObj.duration : info.duration) || 0,
+      duration,
       quality: chosen.qn,
       qualityLabel: chosen.label,
       url: chosen.url,
