@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OOPZ B站放映室助手 (视频/直播直链 + 信息 + 弹幕)
 // @namespace    https://oopz.lonelymeko.top/
-// @version      1.1.0
+// @version      1.2.0
 // @description  一键解析并复制 B 站视频或直播直链、房间信息与弹幕包 (OOPZ_BILI_V1)，无缝粘贴到 OOPZ 放映室同步播放与展示弹幕
 // @author       lonelymeko
 // @license      MIT
@@ -73,8 +73,16 @@
   }
 
   function getPreferredQn() {
-    const qn = Number(GM_getValue(STORE_KEYS.preferredQn, 80));
-    return Number.isFinite(qn) && qn > 0 ? qn : 80;
+    const raw = GM_getValue(STORE_KEYS.preferredQn, 0);
+    const qn = Number(raw);
+    if (raw === 0 || qn === 0) return 0; // 0 = 自动最高
+    return Number.isFinite(qn) && qn > 0 ? qn : 0;
+  }
+
+  function formatQnLabel(qn, descMap) {
+    if (qn === 0) return '自动最高';
+    if (descMap && descMap[qn]) return String(descMap[qn]);
+    return QUALITY_LABELS[qn] || `${qn}P`;
   }
 
   function getPreferUpos() {
@@ -427,6 +435,38 @@
     return [];
   }
 
+  async function fetchVideoPlayUrlForQn(bvid, cid, qn) {
+    const playResp = await gmGetJSON(
+      `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}&qn=${qn}&fnval=1&platform=html5&high_quality=1`,
+    );
+    if (!playResp || playResp.code !== 0 || !playResp.data) {
+      throw new Error((playResp && playResp.message) || '获取视频直链失败');
+    }
+    const playData = playResp.data;
+    const durl = Array.isArray(playData.durl) && playData.durl.length > 0 ? playData.durl[0] : null;
+    if (!durl || !durl.url) {
+      throw new Error('该视频未返回 HTML5 MP4 直链（可能需要登录或属于受限视频）');
+    }
+    const picked = pickBestStreamUrl(durl.url, durl.backup_url, getPreferUpos());
+    const quality = Number(playData.quality || qn);
+    const acceptQuality = Array.isArray(playData.accept_quality)
+      ? playData.accept_quality.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0)
+      : [];
+    const acceptDescription = Array.isArray(playData.accept_description) ? playData.accept_description : [];
+    const descMap = {};
+    acceptQuality.forEach((code, idx) => {
+      if (acceptDescription[idx]) descMap[code] = String(acceptDescription[idx]);
+    });
+    return {
+      quality,
+      label: formatQnLabel(quality, descMap),
+      url: picked.url,
+      backupUrls: picked.backupUrls,
+      acceptQuality,
+      descMap,
+    };
+  }
+
   async function extractBiliVideoPackage(bvid, pageNum = 1, options = {}) {
     const { includeDanmaku = true } = options;
     const viewResp = await gmGetJSON(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`);
@@ -444,29 +484,55 @@
       throw new Error('未能获取到视频 cid');
     }
 
-    const qn = getPreferredQn();
-    const playResp = await gmGetJSON(
-      `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(info.bvid || bvid)}&cid=${cid}&qn=${qn}&fnval=1&platform=html5&high_quality=1`,
-    );
-    if (!playResp || playResp.code !== 0 || !playResp.data) {
-      throw new Error((playResp && playResp.message) || '获取视频直链失败');
-    }
-    const playData = playResp.data;
-    const durl = Array.isArray(playData.durl) && playData.durl.length > 0 ? playData.durl[0] : null;
-    if (!durl || !durl.url) {
-      throw new Error('该视频未返回 HTML5 MP4 直链（可能需要登录或属于受限视频）');
+    const realBvid = info.bvid || bvid;
+    // 先按高档位请求一次，拿到 HTML5 最高可用直链以及 accept_quality 列表
+    const first = await fetchVideoPlayUrlForQn(realBvid, cid, 116);
+    const byQn = new Map();
+    if (first.url) {
+      byQn.set(first.quality, {
+        qn: first.quality,
+        label: first.label,
+        url: first.url,
+        backupUrls: first.backupUrls,
+      });
     }
 
-    const picked = pickBestStreamUrl(durl.url, durl.backup_url, getPreferUpos());
-    const quality = Number(playData.quality || qn);
-    const qualityLabel = QUALITY_LABELS[quality] || `${quality}P`;
+    // 并行拉取其他 HTML5 MP4 可用清晰度档位（通常 2~3 个），供 OOPZ 导入时自由切换
+    const extraQns = Array.from(
+      new Set(first.acceptQuality.filter((code) => code <= 80 && code !== first.quality)),
+    )
+      .sort((a, b) => b - a)
+      .slice(0, 4);
+
+    if (extraQns.length > 0) {
+      const results = await Promise.allSettled(extraQns.map((code) => fetchVideoPlayUrlForQn(realBvid, cid, code)));
+      for (const res of results) {
+        if (res.status !== 'fulfilled' || !res.value || !res.value.url) continue;
+        const item = res.value;
+        if (!byQn.has(item.quality)) {
+          byQn.set(item.quality, {
+            qn: item.quality,
+            label: formatQnLabel(item.quality, first.descMap),
+            url: item.url,
+            backupUrls: item.backupUrls,
+          });
+        }
+      }
+    }
+
+    const qualities = Array.from(byQn.values()).sort((a, b) => b.qn - a.qn);
+    const preferredQn = getPreferredQn();
+    const chosen =
+      preferredQn > 0
+        ? qualities.find((item) => item.qn === preferredQn) || qualities[0]
+        : qualities[0];
     const danmaku = includeDanmaku ? await fetchDanmakuTuples(cid) : [];
 
     return {
       v: 1,
       source: 'bilibili',
       isLive: false,
-      bvid: info.bvid || bvid,
+      bvid: realBvid,
       cid,
       p: actualP,
       title: String(info.title || '').trim(),
@@ -474,10 +540,11 @@
       author: info.owner && info.owner.name ? String(info.owner.name).trim() : '',
       cover: String(info.pic || '').trim().replace(/^http:\/\//i, 'https://'),
       duration: Number(pageObj ? pageObj.duration : info.duration) || 0,
-      quality,
-      qualityLabel,
-      url: picked.url,
-      backupUrls: picked.backupUrls,
+      quality: chosen.qn,
+      qualityLabel: chosen.label,
+      url: chosen.url,
+      backupUrls: chosen.backupUrls,
+      qualities,
       danmakuCount: danmaku.length,
       danmaku,
     };
@@ -506,7 +573,10 @@
             .filter((info) => info && info.host)
             .map((info) => `${info.host}${baseUrl}${info.extra || ''}`);
 
-          candidates.push({ score, currentQn, urls });
+          const acceptQn = Array.isArray(codec.accept_qn)
+            ? codec.accept_qn.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0)
+            : [];
+          candidates.push({ score, currentQn, acceptQn, urls });
         }
       }
     }
@@ -518,6 +588,7 @@
       url: candidates[0].urls[0],
       backupUrls: candidates[0].urls.slice(1),
       quality: candidates[0].currentQn || 10000,
+      acceptQn: candidates[0].acceptQn || [],
     };
   }
 
@@ -552,11 +623,52 @@
     if (!playResp || playResp.code !== 0) {
       throw new Error((playResp && playResp.message) || '获取直播流地址失败');
     }
-    const streams = playResp?.data?.playurl_info?.playurl?.stream || [];
+    const playurlObj = playResp?.data?.playurl_info?.playurl || {};
+    const liveDescMap = {};
+    for (const item of Array.isArray(playurlObj.g_qn_desc) ? playurlObj.g_qn_desc : []) {
+      const qnCode = Number(item?.qn || 0);
+      if (qnCode > 0 && item?.desc) liveDescMap[qnCode] = String(item.desc);
+    }
+    const streams = playurlObj.stream || [];
     const picked = pickBestLiveStream(streams);
     if (!picked || !picked.url) {
       throw new Error('未找到可用的直播流地址');
     }
+
+    const liveByQn = new Map();
+    liveByQn.set(picked.quality, {
+      qn: picked.quality,
+      label: formatQnLabel(picked.quality, liveDescMap),
+      url: picked.url,
+      backupUrls: picked.backupUrls,
+    });
+    const extraLiveQns = Array.from(new Set((picked.acceptQn || []).filter((code) => code !== picked.quality)))
+      .sort((a, b) => b - a)
+      .slice(0, 3);
+    if (extraLiveQns.length > 0) {
+      const extraRes = await Promise.allSettled(
+        extraLiveQns.map((code) =>
+          gmGetJSON(
+            `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=${roomId}&protocol=0,1&format=0,1,2&codec=0,1&qn=${code}&platform=web&ptype=8`,
+            liveHeaders,
+          ),
+        ),
+      );
+      for (const res of extraRes) {
+        if (res.status !== 'fulfilled' || !res.value || res.value.code !== 0) continue;
+        const alt = pickBestLiveStream(res.value?.data?.playurl_info?.playurl?.stream || []);
+        if (alt && alt.url && !liveByQn.has(alt.quality)) {
+          liveByQn.set(alt.quality, {
+            qn: alt.quality,
+            label: formatQnLabel(alt.quality, liveDescMap),
+            url: alt.url,
+            backupUrls: alt.backupUrls,
+          });
+        }
+      }
+    }
+    const liveQualities = Array.from(liveByQn.values()).sort((a, b) => b.qn - a.qn);
+    const chosenLive = liveQualities[0];
 
     let danmuAuth;
     let initialDanmaku = [];
@@ -615,10 +727,11 @@
       title: String(info.title || '').trim() || (author ? `${author} 的直播间` : `B站直播 ${roomId}`),
       author,
       cover: String(info.user_cover || info.keyframe || '').trim().replace(/^http:\/\//i, 'https://'),
-      quality: picked.quality,
-      qualityLabel: QUALITY_LABELS[picked.quality] || '直播',
-      url: picked.url,
-      backupUrls: picked.backupUrls,
+      quality: chosenLive.qn,
+      qualityLabel: chosenLive.label,
+      url: chosenLive.url,
+      backupUrls: chosenLive.backupUrls,
+      qualities: liveQualities,
       danmuAuth,
       danmakuCount: initialDanmaku.length,
       danmaku: initialDanmaku,
@@ -676,17 +789,18 @@
 
       if (action === 'package') {
         await copyText(PACKAGE_PREFIX + JSON.stringify(pkg));
+        const qCountNote = Array.isArray(pkg.qualities) && pkg.qualities.length > 1 ? `（含 ${pkg.qualities.length} 档画质）` : '';
         if (pkg.isLive) {
           showToast(
             '已复制 OOPZ 直播包',
-            `${displayTitle} · ${pkg.qualityLabel} · ${pkg.danmuAuth ? '含实时弹幕' : '仅直播画面'}`,
+            `${displayTitle} · ${pkg.qualityLabel}${qCountNote} · ${pkg.danmuAuth ? '含实时弹幕' : '仅直播画面'}`,
             'success',
             4200,
           );
         } else {
           showToast(
             '已复制 OOPZ 放映包',
-            `${displayTitle} · ${pkg.qualityLabel} · ${pkg.danmakuCount} 条弹幕`,
+            `${displayTitle} · ${pkg.qualityLabel}${qCountNote} · ${pkg.danmakuCount} 条弹幕`,
             'success',
             4200,
           );
@@ -1032,10 +1146,12 @@
       }
     });
 
-    GM_registerMenuCommand(`切换画质偏好 (当前: ${QUALITY_LABELS[getPreferredQn()] || getPreferredQn()})`, () => {
-      const nextQn = getPreferredQn() === 80 ? 64 : 80;
+    GM_registerMenuCommand(`切换画质偏好 (当前: ${formatQnLabel(getPreferredQn())})`, () => {
+      const cycle = [0, 80, 64, 32];
+      const idx = cycle.indexOf(getPreferredQn());
+      const nextQn = cycle[(idx + 1) % cycle.length];
       GM_setValue(STORE_KEYS.preferredQn, nextQn);
-      showToast('已切换画质偏好', QUALITY_LABELS[nextQn], 'success');
+      showToast('已切换画质偏好', formatQnLabel(nextQn), 'success');
     });
 
     GM_registerMenuCommand(`切换 UPOS 镜像优选 (当前: ${getPreferUpos() ? '开' : '关'})`, () => {
