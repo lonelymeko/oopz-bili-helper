@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OOPZ B站放映室助手 (视频/直播直链 + 信息 + 弹幕)
 // @namespace    https://oopz.lonelymeko.top/
-// @version      1.3.0
+// @version      1.3.1
 // @description  一键解析并复制 B 站视频(含 DASH 1080P/4K)或直播直链、房间信息与弹幕包 (OOPZ_BILI_V1)，并在 OOPZ 放映室提供免服务器流量的直连桥接
 // @author       lonelymeko
 // @license      MIT
@@ -40,19 +40,23 @@
   'use strict';
 
   const PACKAGE_PREFIX = 'OOPZ_BILI_V1:';
-  const BRIDGE_VERSION = '1.3.0';
+  const BRIDGE_VERSION = '1.3.1';
   const DEFAULT_OOPZ_URL = 'https://oopz.lonelymeko.top/';
+
+  function isOfficialBiliCdnHost(hostname) {
+    const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+    if (host === 'bilivideo.com' || host.endsWith('.bilivideo.com')) return true;
+    if (host === 'bilivideo.cn' || host.endsWith('.bilivideo.cn')) return true;
+    if (host === 'hdslb.com' || host.endsWith('.hdslb.com')) return true;
+    if (host.startsWith('upos-') && host.endsWith('.akamaized.net')) return true;
+    return false;
+  }
 
   function isAllowedBiliCdnUrl(rawUrl) {
     try {
       const parsed = new URL(rawUrl);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-      const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
-      if (host === 'bilivideo.com' || host.endsWith('.bilivideo.com')) return true;
-      if (host === 'bilivideo.cn' || host.endsWith('.bilivideo.cn')) return true;
-      if (host === 'hdslb.com' || host.endsWith('.hdslb.com')) return true;
-      if (host.startsWith('upos-') && host.endsWith('.akamaized.net')) return true;
-      return false;
+      return isOfficialBiliCdnHost(parsed.hostname);
     } catch {
       return false;
     }
@@ -430,8 +434,13 @@
 
   function isMcdnHost(rawUrl) {
     try {
-      const host = new URL(rawUrl).hostname.toLowerCase();
-      return host.includes('mcdn.bilivideo.') || host.includes('szbdyd.com');
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (host.includes('mcdn.bilivideo.') || host.includes('szbdyd.com')) return true;
+      if (parsed.searchParams.get('os') === 'mcdn' || parsed.searchParams.has('mcdnid')) return true;
+      // 第三方 PCDN 域名（如 *.edge.mountaintoys.cn）同样视为 mcdn，优先避开改选 upos 镜像
+      if (!isOfficialBiliCdnHost(host)) return true;
+      return false;
     } catch {
       return false;
     }
