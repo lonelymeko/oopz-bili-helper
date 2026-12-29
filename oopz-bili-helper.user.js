@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OOPZ B站放映室助手 (视频/直播直链 + 信息 + 弹幕)
 // @namespace    https://oopz.lonelymeko.top/
-// @version      1.3.1
+// @version      1.3.2
 // @description  一键解析并复制 B 站视频(含 DASH 1080P/4K)或直播直链、房间信息与弹幕包 (OOPZ_BILI_V1)，并在 OOPZ 放映室提供免服务器流量的直连桥接
 // @author       lonelymeko
 // @license      MIT
@@ -40,7 +40,7 @@
   'use strict';
 
   const PACKAGE_PREFIX = 'OOPZ_BILI_V1:';
-  const BRIDGE_VERSION = '1.3.1';
+  const BRIDGE_VERSION = '1.3.2';
   const DEFAULT_OOPZ_URL = 'https://oopz.lonelymeko.top/';
 
   function isOfficialBiliCdnHost(hostname) {
@@ -66,8 +66,11 @@
   // 让放映室可以直接在用户本机播放 1080P/4K DASH，不消耗服务器带宽。
   if (!window.location.hostname.toLowerCase().endsWith('bilibili.com')) {
     document.documentElement.dataset.oopzBiliBridge = BRIDGE_VERSION;
+    console.info(`[OOPZ-BiliBridge] ready v${BRIDGE_VERSION}`);
     window.addEventListener('message', (event) => {
-      if (event.source !== window) return;
+      // Tampermonkey 沙箱下 window 是代理对象，event.source !== window 恒成立，
+      // 因此改用同源校验 event.origin === window.location.origin。
+      if (event.origin !== window.location.origin) return;
       const msg = event.data;
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'OOPZ_BILI_BRIDGE_PING') {
@@ -95,11 +98,10 @@
         headers,
         onload(resp) {
           const ok = resp.status >= 200 && resp.status < 300;
-          const buf = resp.response instanceof ArrayBuffer ? resp.response : new ArrayBuffer(0);
+          const rawBuf = resp.response && typeof resp.response.byteLength === 'number' ? resp.response : new ArrayBuffer(0);
           window.postMessage(
-            { type: 'OOPZ_BILI_FETCH_RES', id, ok, status: resp.status, buffer: buf, error: ok ? '' : `HTTP ${resp.status}` },
+            { type: 'OOPZ_BILI_FETCH_RES', id, ok, status: resp.status, buffer: rawBuf, error: ok ? '' : `HTTP ${resp.status}` },
             window.location.origin,
-            [buf],
           );
         },
         onerror() {
