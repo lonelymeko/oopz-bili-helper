@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OOPZ B站放映室助手 (视频/直播直链 + 信息 + 弹幕)
 // @namespace    https://oopz.lonelymeko.top/
-// @version      1.4.0
+// @version      1.4.1
 // @description  一键解析并复制 B 站视频/番剧(含 DASH 1080P/4K)或直播直链、信息与弹幕包 (OOPZ_BILI_V1)，并在 OOPZ 放映室提供免服务器流量的直连桥接
 // @author       lonelymeko
 // @license      MIT
@@ -41,7 +41,7 @@
   'use strict';
 
   const PACKAGE_PREFIX = 'OOPZ_BILI_V1:';
-  const BRIDGE_VERSION = '1.4.0';
+  const BRIDGE_VERSION = '1.4.1';
   const DEFAULT_OOPZ_URL = 'https://oopz.lonelymeko.top/';
 
   function isOfficialBiliCdnHost(hostname) {
@@ -64,10 +64,140 @@
   }
 
   // 在 OOPZ 站点页面上仅启动只读 B 站 CDN 直连桥接（带 Referer: bilibili.com），
-  // 让放映室可以直接在用户本机播放 1080P/4K DASH，不消耗服务器带宽。
+  // 让放映室可以直接在用户本机播放 1080P/4K DASH，不消耗服务器带宽，
+  // 并支持播放中切换清晰度时按 bvid/cid 实时拉取最新流地址。
   if (!window.location.hostname.toLowerCase().endsWith('bilibili.com')) {
     document.documentElement.dataset.oopzBiliBridge = BRIDGE_VERSION;
     console.info(`[OOPZ-BiliBridge] ready v${BRIDGE_VERSION}`);
+
+    function bridgeGmGetJSON(apiUrl) {
+      return new Promise((resolve, reject) => {
+        GM_xmlhttpRequest({
+          method: 'GET',
+          url: apiUrl,
+          timeout: 8000,
+          headers: { Referer: 'https://www.bilibili.com/', Accept: 'application/json' },
+          onload(resp) {
+            if (resp.status >= 200 && resp.status < 300) {
+              try {
+                resolve(JSON.parse(resp.responseText || '{}'));
+              } catch (e) {
+                reject(e);
+              }
+            } else {
+              reject(new Error(`HTTP ${resp.status}`));
+            }
+          },
+          onerror: () => reject(new Error('network error')),
+          ontimeout: () => reject(new Error('timeout')),
+        });
+      });
+    }
+
+    function bridgePickUrl(primary, backups) {
+      const list = [primary, ...(Array.isArray(backups) ? backups : [])]
+        .filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u.trim()))
+        .map((u) => u.trim());
+      if (!list.length) return '';
+      const isUpos = (u) => {
+        try {
+          const h = new URL(u).hostname.toLowerCase();
+          return h.startsWith('upos-') && (h.endsWith('.bilivideo.com') || h.endsWith('.akamaized.net'));
+        } catch {
+          return false;
+        }
+      };
+      const isBad = (u) => {
+        try {
+          const p = new URL(u);
+          const h = p.hostname.toLowerCase();
+          if (h.includes('mcdn.bilivideo.') || h.includes('szbdyd.com')) return true;
+          if (p.searchParams.get('os') === 'mcdn' || p.searchParams.has('mcdnid')) return true;
+          return !isOfficialBiliCdnHost(h);
+        } catch {
+          return true;
+        }
+      };
+      return list.find(isUpos) || list.find((u) => !isBad(u)) || list[0];
+    }
+
+    async function bridgeResolveFreshQuality({ bvid, cid, qn, preferDash, isBangumi, label }) {
+      const cleanCid = Number(cid);
+      const cleanQn = Number(qn);
+      if (!Number.isFinite(cleanCid) || cleanCid <= 0 || !Number.isFinite(cleanQn) || cleanQn <= 0) {
+        return '';
+      }
+      const bvidStr = String(bvid || '').trim();
+      const epMatch = bvidStr.match(/^ep(\d+)$/i);
+      const usePgc = Boolean(isBangumi || epMatch);
+      const epId = epMatch ? Number(epMatch[1]) : 0;
+
+      if (preferDash) {
+        const apiUrl = usePgc
+          ? `https://api.bilibili.com/pgc/player/web/playurl?${epId ? `ep_id=${epId}&` : ''}cid=${cleanCid}&qn=127&fnver=0&fnval=4048&fourk=1`
+          : `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvidStr)}&cid=${cleanCid}&qn=127&fnval=4048&fourk=1`;
+        const resp = await bridgeGmGetJSON(apiUrl);
+        const data = resp && resp.code === 0 ? resp.result || resp.data : null;
+        const dash = data && data.dash;
+        if (!dash || !Array.isArray(dash.video) || !Array.isArray(dash.audio)) return '';
+
+        const bestAudio = dash.audio
+          .map((t) => {
+            const url = bridgePickUrl(t.baseUrl || t.base_url, t.backupUrl || t.backup_url);
+            const sb = t.SegmentBase || t.segment_base;
+            const init = sb && String(sb.Initialization || sb.initialization || '').trim();
+            const idx = sb && String(sb.indexRange || sb.index_range || '').trim();
+            if (!url || !init || !idx) return null;
+            return { t, url, init, idx, bw: Number(t.bandwidth || 0) };
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.bw - a.bw)[0];
+        if (!bestAudio) return '';
+
+        const matchedVideos = dash.video
+          .filter((t) => Number(t.id) === cleanQn)
+          .map((t) => {
+            const url = bridgePickUrl(t.baseUrl || t.base_url, t.backupUrl || t.backup_url);
+            const sb = t.SegmentBase || t.segment_base;
+            const init = sb && String(sb.Initialization || sb.initialization || '').trim();
+            const idx = sb && String(sb.indexRange || sb.index_range || '').trim();
+            if (!url || !init || !idx) return null;
+            const codecs = String(t.codecs || '');
+            const isAvc = Number(t.codecid) === 7 || codecs.startsWith('avc1');
+            return { t, url, init, idx, score: (isAvc ? 10000000 : 0) + Number(t.bandwidth || 0) };
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.score - a.score);
+
+        const bestVideo = matchedVideos[0];
+        if (!bestVideo) return '';
+        const qs = new URLSearchParams();
+        qs.set('v', bestVideo.url);
+        qs.set('a', bestAudio.url);
+        qs.set('vc', String(bestVideo.t.codecs || 'avc1.640028'));
+        qs.set('ac', String(bestAudio.t.codecs || 'mp4a.40.2'));
+        qs.set('vm', String(bestVideo.t.mimeType || bestVideo.t.mime_type || 'video/mp4'));
+        qs.set('am', String(bestAudio.t.mimeType || bestAudio.t.mime_type || 'audio/mp4'));
+        qs.set('vr', bestVideo.init);
+        qs.set('vi', bestVideo.idx);
+        qs.set('ar', bestAudio.init);
+        qs.set('ai', bestAudio.idx);
+        if (Number(dash.duration) > 0) qs.set('d', String(Math.round(Number(dash.duration))));
+        qs.set('qn', String(cleanQn));
+        if (label) qs.set('ql', String(label));
+        return `bili-dash://play?${qs.toString()}`;
+      }
+
+      const mp4ApiUrl = usePgc
+        ? `https://api.bilibili.com/pgc/player/web/playurl?${epId ? `ep_id=${epId}&` : ''}cid=${cleanCid}&qn=${cleanQn}&fnver=0&fnval=1&platform=html5&high_quality=1`
+        : `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvidStr)}&cid=${cleanCid}&qn=${cleanQn}&fnval=1&platform=html5&high_quality=1`;
+      const resp = await bridgeGmGetJSON(mp4ApiUrl);
+      const data = resp && resp.code === 0 ? resp.result || resp.data : null;
+      const durl = data && Array.isArray(data.durl) && data.durl[0];
+      if (!durl || !durl.url) return '';
+      return bridgePickUrl(durl.url, durl.backup_url);
+    }
+
     window.addEventListener('message', (event) => {
       // Tampermonkey 沙箱下 window 是代理对象，event.source !== window 恒成立，
       // 因此改用同源校验 event.origin === window.location.origin。
@@ -76,6 +206,24 @@
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'OOPZ_BILI_BRIDGE_PING') {
         window.postMessage({ type: 'OOPZ_BILI_BRIDGE_READY', version: BRIDGE_VERSION }, window.location.origin);
+        return;
+      }
+      if (msg.type === 'OOPZ_BILI_RESOLVE_QN_REQ') {
+        const { id } = msg;
+        if (!id) return;
+        bridgeResolveFreshQuality(msg)
+          .then((freshUrl) => {
+            window.postMessage(
+              { type: 'OOPZ_BILI_RESOLVE_QN_RES', id, ok: Boolean(freshUrl), url: freshUrl || '' },
+              window.location.origin,
+            );
+          })
+          .catch((err) => {
+            window.postMessage(
+              { type: 'OOPZ_BILI_RESOLVE_QN_RES', id, ok: false, url: '', error: err instanceof Error ? err.message : String(err) },
+              window.location.origin,
+            );
+          });
         return;
       }
       if (msg.type !== 'OOPZ_BILI_FETCH_REQ') return;
@@ -922,16 +1070,20 @@
     }
 
     const preferredQn = getPreferredQn();
+    // 普通投稿视频默认优先选最高档 HTML5 MP4 直连（免插件零服务器流量），
+    // 同时把全部 DASH 高清档位保留在 qualities 列表中供播放时随时切换。
+    const highestDirectMp4 = qualities.find((item) => !String(item.url || '').startsWith('bili-dash://'));
     const chosen =
       preferredQn > 0
-        ? qualities.find((item) => item.qn === preferredQn) || qualities[0]
-        : qualities[0];
+        ? qualities.find((item) => item.qn === preferredQn) || highestDirectMp4 || qualities[0]
+        : highestDirectMp4 || qualities[0];
     const danmaku = includeDanmaku ? await fetchDanmakuTuples(cid) : [];
 
     return {
       v: 1,
       source: 'bilibili',
       isLive: false,
+      isBangumi: false,
       bvid: realBvid,
       cid,
       p: actualP,
